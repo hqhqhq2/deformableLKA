@@ -40,6 +40,13 @@ parser.add_argument("--batch_size", type=int, default=24, help="batch_size per g
 parser.add_argument("--num_workers", type=int, default=8, help="num_workers")
 parser.add_argument("--eval_interval", type=int, default=20, help="eval_interval")
 parser.add_argument("--model_name", type=str, default="MaxViT_deform_LKA", help="model_name")
+parser.add_argument(
+    "--input_mode",
+    type=str,
+    default="fusion3",
+    choices=["original", "stack3", "fusion3"],
+    help="original 2D, three-slice channel stack, or three-slice feature fusion",
+)
 parser.add_argument("--n_gpu", type=int, default=1, help="total gpu")
 parser.add_argument("--deterministic", type=int, default=1, help="whether to use deterministic training")
 parser.add_argument("--base_lr", type=float, default=0.05, help="segmentation network base learning rate")
@@ -118,7 +125,7 @@ if __name__ == "__main__":
     if not os.path.exists(args.output_dir):
         os.makedirs(args.output_dir)
 
-    net = MaxViT_deformableLKAFormer().cuda(0)
+    net = MaxViT_deformableLKAFormer(input_mode=args.input_mode).cuda(0)
     input = torch.rand((1,3,224,224)).cuda(0)
     n_parameters = sum(p.numel() for p in net.parameters() if p.requires_grad)
     flops = FlopCountAnalysis(net, input)

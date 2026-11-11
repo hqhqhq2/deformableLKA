@@ -1,5 +1,6 @@
 import os
 import random
+import re
 import h5py
 import numpy as np
 import torch
@@ -73,13 +74,25 @@ class RandomGenerator(object):
 
 
 class Synapse_dataset(Dataset):
-    def __init__(self, base_dir, list_dir, split, img_size, norm_x_transform=None, norm_y_transform=None):
+    def __init__(
+        self, base_dir, list_dir, split, img_size, norm_x_transform=None,
+        norm_y_transform=None, input_mode="fusion3"
+    ):
         self.norm_x_transform = norm_x_transform
         self.norm_y_transform = norm_y_transform
         self.split = split
         self.sample_list = open(os.path.join(list_dir, self.split+'.txt')).readlines()
         self.data_dir = base_dir
         self.img_size = img_size
+        self.input_mode = input_mode
+        self.slice_indices = {}
+        if self.split == "train":
+            for name in (line.strip() for line in self.sample_list):
+                match = re.match(r"^(.*)_slice(\d+)$", name)
+                if match:
+                    self.slice_indices.setdefault(match.group(1), []).append(int(match.group(2)))
+            for indices in self.slice_indices.values():
+                indices.sort()
 
         self.img_aug = iaa.SomeOf((0,4),[
             iaa.Flipud(0.5, name="Flipud"),
@@ -99,16 +112,34 @@ class Synapse_dataset(Dataset):
     def __len__(self):
         return len(self.sample_list)
 
+    def _read_train_slice(self, case_name, slice_index):
+        path = os.path.join(self.data_dir, f"{case_name}_slice{slice_index:03d}.npz")
+        with np.load(path) as data:
+            return data["image"], data["label"]
+
     def __getitem__(self, idx):
         if self.split == "train":
-            slice_name = self.sample_list[idx].strip('\n')
-            data_path = os.path.join(self.data_dir, slice_name+'.npz')
-            data = np.load(data_path)
-            image, label = data['image'], data['label']
-            image,label = augment_seg(self.img_aug, image, label)
-            x, y = image.shape
+            slice_name = self.sample_list[idx].strip()
+            match = re.match(r"^(.*)_slice(\d+)$", slice_name)
+            if match is None:
+                raise ValueError(f"Expected a Synapse slice name, got {slice_name!r}")
+            case_name, center_index = match.group(1), int(match.group(2))
+            indices = self.slice_indices[case_name]
+            position = indices.index(center_index)
+            neighbor_positions = [max(0, position - 1), position, min(len(indices) - 1, position + 1)]
+            center_image, label = self._read_train_slice(case_name, center_index)
+            if self.input_mode == "original":
+                image = center_image
+            else:
+                neighboring_slices = [
+                    self._read_train_slice(case_name, indices[p])[0]
+                    for p in neighbor_positions
+                ]
+                image = np.stack(neighboring_slices, axis=-1)
+            image, label = augment_seg(self.img_aug, image, label)
+            x, y = image.shape[:2]
             if x != self.img_size or y != self.img_size:
-                image = zoom(image, (self.img_size / x, self.img_size / y), order=3)  # why not 3?
+                image = zoom(image, (self.img_size / x, self.img_size / y, 1), order=3)
                 label = zoom(label, (self.img_size / x, self.img_size / y), order=0)
 
         else:

@@ -60,20 +60,33 @@ def calculate_metric_percase(pred, gt):
         return 0, 0
 
 
-def test_single_volume(image, label, net, classes, patch_size=[256, 256], test_save_path=None, case=None, z_spacing=1):
+def test_single_volume(
+    image, label, net, classes, patch_size=[256, 256], test_save_path=None,
+    case=None, z_spacing=1, input_mode="original"
+):
     image, label = image.squeeze(0).cpu().detach().numpy(), label.squeeze(0).cpu().detach().numpy()
     if len(image.shape) == 3:
         prediction = np.zeros_like(label)
         for ind in range(image.shape[0]):
-            slice = image[ind, :, :]
+            if input_mode == "original":
+                slice = image[ind, :, :]
+            else:
+                neighbor_indices = [
+                    max(0, ind - 1), ind, min(image.shape[0] - 1, ind + 1)
+                ]
+                slice = np.stack([image[z] for z in neighbor_indices], axis=-1)
             x, y = slice.shape[0], slice.shape[1]
             if x != patch_size[0] or y != patch_size[1]:
-                slice = zoom(slice, (patch_size[0] / x, patch_size[1] / y), order=3)  # previous using 0
+                zoom_factors = (patch_size[0] / x, patch_size[1] / y)
+                if slice.ndim == 3:
+                    zoom_factors += (1,)
+                slice = zoom(slice, zoom_factors, order=3)
             x_transforms = transforms.Compose([
                 transforms.ToTensor(),
                 transforms.Normalize([0.5], [0.5])
             ])
-            input = x_transforms(slice).unsqueeze(0).float().cuda()
+            device = next(net.parameters()).device
+            input = x_transforms(slice).unsqueeze(0).float().to(device)
 
             net.eval()
             with torch.no_grad():
@@ -87,8 +100,8 @@ def test_single_volume(image, label, net, classes, patch_size=[256, 256], test_s
                     pred = out
                 prediction[ind] = pred
     else:
-        input = torch.from_numpy(image).unsqueeze(
-            0).unsqueeze(0).float().cuda()
+        input = torch.from_numpy(image).unsqueeze(0).unsqueeze(0).float()
+        input = input.to(next(net.parameters()).device)
         net.eval()
         with torch.no_grad():
             out = torch.argmax(torch.softmax(net(input), dim=1), dim=1).squeeze(0)

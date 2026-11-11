@@ -30,7 +30,8 @@ def inference(model, testloader, args, test_save_path=None):
         h, w = sampled_batch["image"].size()[2:]
         image, label, case_name = sampled_batch["image"], sampled_batch["label"], sampled_batch['case_name'][0]
         metric_i = test_single_volume(image, label, model, classes=args.num_classes, patch_size=[args.img_size, args.img_size],
-                                      test_save_path=test_save_path, case=case_name, z_spacing=args.z_spacing)
+                                      test_save_path=test_save_path, case=case_name, z_spacing=args.z_spacing,
+                                      input_mode=args.input_mode)
         metric_list += np.array(metric_i)
         logging.info(' idx %d case %s mean_dice %f mean_hd95 %f' % (i_batch, case_name, np.mean(metric_i, axis=0)[0], np.mean(metric_i, axis=0)[1]))
     
@@ -92,7 +93,8 @@ def trainer_synapse(args, model, snapshot_path):
     y_transforms = transforms.ToTensor()
 
     db_train = Synapse_dataset(base_dir=args.root_path, list_dir=args.list_dir, split="train",img_size=args.img_size,
-                               norm_x_transform = x_transforms, norm_y_transform = y_transforms)
+                               norm_x_transform = x_transforms, norm_y_transform = y_transforms,
+                               input_mode=args.input_mode)
 
     print("The length of train set is: {}".format(len(db_train)))
     def worker_init_fn(worker_id):

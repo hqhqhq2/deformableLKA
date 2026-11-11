@@ -631,12 +631,48 @@ from networks.merit_lib.networks import MaxViT4Out_Small
 
 
 
-class MaxViT_deformableLKAFormer(nn.Module):
-    def __init__(self, num_classes=9, head_count=1, token_mlp_mode="mix_skip"):
+class CrossSliceFeatureFusion(nn.Module):
+    """Fuse neighboring-slice features into the center-slice feature map."""
+
+    def __init__(self, channels, reduction=8):
         super().__init__()
+        hidden = max(channels // reduction, 16)
+        self.query = nn.Conv2d(channels, hidden, kernel_size=1, bias=False)
+        self.key = nn.Conv2d(channels, hidden, kernel_size=1, bias=False)
+        self.value = nn.Conv2d(channels, channels, kernel_size=1, bias=False)
+        self.proj = nn.Conv2d(channels, channels, kernel_size=1, bias=False)
+        nn.init.zeros_(self.proj.weight)
+        self.scale = hidden ** -0.5
+
+    def forward(self, features):
+        # features: [batch, slices, channels, height, width]
+        batch, slices, channels, height, width = features.shape
+        center = features[:, slices // 2]
+        query = self.query(center).unsqueeze(1)
+        flat = features.reshape(batch * slices, channels, height, width)
+        keys = self.key(flat).view(batch, slices, -1, height, width)
+        values = self.value(flat).view(batch, slices, channels, height, width)
+        scores = (query * keys).sum(dim=2) * self.scale
+        weights = scores.softmax(dim=1).unsqueeze(2)
+        fused = (weights * values).sum(dim=1)
+        return center + self.proj(fused)
+
+
+class MaxViT_deformableLKAFormer(nn.Module):
+    def __init__(
+        self, num_classes=9, head_count=1, token_mlp_mode="mix_skip", input_mode="fusion3"
+    ):
+        super().__init__()
+        if input_mode not in {"original", "stack3", "fusion3"}:
+            raise ValueError(f"Unknown input mode: {input_mode}")
+        self.input_mode = input_mode
 
         # Encoder
         self.backbone = MaxViT4Out_Small(n_class=num_classes, img_size=224)
+        if input_mode == "fusion3":
+            self.cross_slice_fusion = nn.ModuleList(
+                [CrossSliceFeatureFusion(channels) for channels in (768, 384, 192, 96)]
+            )
 
         # Decoder
         d_base_feat_size = 7  # 16 for 512 input size, and 7 for 224
@@ -679,11 +715,32 @@ class MaxViT_deformableLKAFormer(nn.Module):
         )
 
     def forward(self, x):
-        # ---------------Encoder-------------------------
-        if x.size()[1] == 1:
-            x = x.repeat(1, 3, 1, 1)
+        # Inputs: original [B,1,H,W]; stack3/fusion3 [B,3,H,W].
+        if x.ndim != 4:
+            raise ValueError(f"Expected [B, slices, H, W], got {tuple(x.shape)}")
+        batch, slices, height, width = x.shape
+        if self.input_mode == "original":
+            if slices != 1:
+                raise ValueError("original mode expects one center slice")
+            encoded = self.backbone(x.repeat(1, 3, 1, 1))
+        elif self.input_mode == "stack3":
+            if slices != 3:
+                raise ValueError("stack3 mode expects previous, center, and next slices")
+            encoded = self.backbone(x)
+        else:
+            if slices != 3:
+                raise ValueError("fusion3 mode expects previous, center, and next slices")
+            backbone_input = x.reshape(batch * slices, 1, height, width).repeat(1, 3, 1, 1)
+            encoded_slices = self.backbone(backbone_input)
+            encoded = []
+            for stage_features, fusion in zip(encoded_slices, self.cross_slice_fusion):
+                stage_features = stage_features.view(
+                    batch, slices, *stage_features.shape[1:]
+                )
+                encoded.append(fusion(stage_features))
 
-        output_enc_3, output_enc_2, output_enc_1, output_enc_0 = self.backbone(x)
+        # ---------------Encoder-------------------------
+        output_enc_3, output_enc_2, output_enc_1, output_enc_0 = encoded
 
         b, c, _, _ = output_enc_3.shape
 
