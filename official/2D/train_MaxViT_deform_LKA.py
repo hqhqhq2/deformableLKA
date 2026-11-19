@@ -126,8 +126,9 @@ if __name__ == "__main__":
         os.makedirs(args.output_dir)
 
     net = MaxViT_deformableLKAFormer(input_mode=args.input_mode).cuda(0)
-    input = torch.rand((1,3,224,224)).cuda(0)
+    input = torch.rand((1, 1 if args.input_mode == 'original' else 3, 224, 224)).cuda(0)
     n_parameters = sum(p.numel() for p in net.parameters() if p.requires_grad)
+    net.eval()  # Profiling must not update BatchNorm statistics.
     flops = FlopCountAnalysis(net, input)
     model_flops = flops.total()
     print(f"Total trainable parameters: {round(n_parameters * 1e-6, 2)} M")

@@ -660,7 +660,8 @@ class CrossSliceFeatureFusion(nn.Module):
 
 class MaxViT_deformableLKAFormer(nn.Module):
     def __init__(
-        self, num_classes=9, head_count=1, token_mlp_mode="mix_skip", input_mode="fusion3"
+        self, num_classes=9, head_count=1, token_mlp_mode="mix_skip", input_mode="fusion3",
+        backbone_pretrain=True,
     ):
         super().__init__()
         if input_mode not in {"original", "stack3", "fusion3"}:
@@ -668,7 +669,7 @@ class MaxViT_deformableLKAFormer(nn.Module):
         self.input_mode = input_mode
 
         # Encoder
-        self.backbone = MaxViT4Out_Small(n_class=num_classes, img_size=224)
+        self.backbone = MaxViT4Out_Small(n_class=num_classes, img_size=224, pretrain=backbone_pretrain)
         if input_mode == "fusion3":
             self.cross_slice_fusion = nn.ModuleList(
                 [CrossSliceFeatureFusion(channels) for channels in (768, 384, 192, 96)]

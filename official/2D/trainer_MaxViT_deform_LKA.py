@@ -22,6 +22,13 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import datetime
 
+def seed_worker(worker_id):
+    seed = torch.initial_seed() % (2 ** 32)
+    random.seed(seed)
+    np.random.seed(seed)
+    import imgaug as ia
+    ia.seed(seed)
+
 def inference(model, testloader, args, test_save_path=None):
     model.eval()
     metric_list = 0.0
@@ -55,7 +62,7 @@ def plot_result(dice, h, snapshot_path,args):
     df['mean_dice'].plot()
     resolution_value = 1200
     plt.title('Mean Dice')
-    date_and_time = datetime.datetime.now()
+    date_and_time = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
     filename = f'{args.model_name}_' + str(date_and_time)+'dice'+'.png'
     save_mode_path = os.path.join(snapshot_path, filename)
     plt.savefig(save_mode_path, format="png", dpi=resolution_value)
@@ -97,11 +104,8 @@ def trainer_synapse(args, model, snapshot_path):
                                input_mode=args.input_mode)
 
     print("The length of train set is: {}".format(len(db_train)))
-    def worker_init_fn(worker_id):
-        random.seed(args.seed + worker_id)
-
     trainloader = DataLoader(db_train, batch_size=batch_size, shuffle=True, num_workers=args.num_workers, pin_memory=True,
-                             worker_init_fn=worker_init_fn)
+                             worker_init_fn=seed_worker)
 
     db_test = Synapse_dataset(base_dir=args.test_path, split="test_vol", list_dir=args.list_dir, img_size=args.img_size)
     testloader = DataLoader(db_test, batch_size=1, shuffle=False, num_workers=1)
@@ -167,12 +171,12 @@ def trainer_synapse(args, model, snapshot_path):
                 acc_loss_dc = 0.0
 
             if iter_num % 100 == 0:
-                image = image_batch[1, 0:1, :, :]
-                image = (image - image.min()) / (image.max() - image.min())
+                image = image_batch[0, 0:1, :, :]
+                image = (image - image.min()) / (image.max() - image.min()).clamp_min(1e-8)
                 writer.add_image('train/Image', image, iter_num)
                 outputs = torch.argmax(torch.softmax(outputs, dim=1), dim=1, keepdim=True)
-                writer.add_image('train/Prediction', outputs[1, ...] * 50, iter_num)
-                labs = label_batch[1, ...].unsqueeze(0) * 50
+                writer.add_image('train/Prediction', outputs[0, ...] * 50, iter_num)
+                labs = label_batch[0, ...].unsqueeze(0) * 50
                 writer.add_image('train/GroundTruth', labs, iter_num)
 
 

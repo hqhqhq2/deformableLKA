@@ -17,6 +17,7 @@ from trainer_MaxViT_deform_LKA import trainer_synapse
 from utils import test_single_volume
 
 parser = argparse.ArgumentParser()
+parser.add_argument('--input_mode', choices=['original', 'stack3', 'fusion3'], default='original')
 parser.add_argument(
     "--volume_path",
     type=str,
@@ -93,6 +94,7 @@ def inference(args, model, test_save_path=None):
             test_save_path=test_save_path,
             case=case_name,
             z_spacing=args.z_spacing,
+            input_mode=args.input_mode,
         )
         metric_list += np.array(metric_i)
         logging.info(
@@ -132,7 +134,7 @@ if __name__ == "__main__":
     args.z_spacing = dataset_config[dataset_name]["z_spacing"]
     args.is_pretrain = True
 
-    net = MaxViT_deformableLKAFormer(num_classes=args.num_classes).cuda(0)
+    net = MaxViT_deformableLKAFormer(num_classes=args.num_classes, input_mode=args.input_mode).cuda(0)
 
     snapshot = os.path.join(args.output_dir, "best_model.pth")
     if not os.path.exists(snapshot):

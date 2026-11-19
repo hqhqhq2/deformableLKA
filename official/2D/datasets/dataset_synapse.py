@@ -139,14 +139,17 @@ class Synapse_dataset(Dataset):
             image, label = augment_seg(self.img_aug, image, label)
             x, y = image.shape[:2]
             if x != self.img_size or y != self.img_size:
-                image = zoom(image, (self.img_size / x, self.img_size / y, 1), order=3)
+                factors = (self.img_size / x, self.img_size / y)
+                if image.ndim == 3:
+                    factors += (1,)
+                image = zoom(image, factors, order=3)
                 label = zoom(label, (self.img_size / x, self.img_size / y), order=0)
 
         else:
             vol_name = self.sample_list[idx].strip('\n')
             filepath = self.data_dir + "/{}.npy.h5".format(vol_name)
-            data = h5py.File(filepath)
-            image, label = data['image'][:], data['label'][:]
+            with h5py.File(filepath, 'r') as data:
+                image, label = data['image'][:], data['label'][:]
         
         
 
