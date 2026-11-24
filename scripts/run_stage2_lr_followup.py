@@ -1,5 +1,6 @@
 """Replay the late validation drop and compare two AdamW rates from epoch 6."""
 import argparse
+import csv
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--previous", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--mode", choices=("original", "fusion3"), default="original")
     args = parser.parse_args()
     previous, output = args.previous.resolve(), args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -18,13 +20,13 @@ def main():
     with status.open("x") as stream:
         stream.write("REPLAYING\n")
     try:
-        run(previous, output, status)
+        run(previous, output, status, args.mode)
     except Exception:
         status.write_text("FAILED\n" + traceback.format_exc(), encoding="utf-8")
         raise
 
 
-def run(previous, output, status):
+def run(previous, output, status, mode):
     base = previous.parent / "stage2_20261119"
     sys.path.insert(0, str(base))
     import followup as f
@@ -52,11 +54,11 @@ def run(previous, output, status):
                    np.load(cache / f"{case}_labels.npy", mmap_mode="r"))
 
     f.val_volumes = volumes
-    model = f.load_model("original")
+    model = f.load_model(mode)
     target = 4
 
     def evaluate(name, epoch, lr=None, train_loss=None):
-        rows, preds = f.eval_dev(model, "original")
+        rows, preds = f.eval_dev(model, mode)
         for row, (_, _, truth) in zip(rows, volumes()):
             predicted = preds[row["case"]]
             true_kidney, pred_kidney = truth == target, predicted == target
@@ -72,12 +74,26 @@ def run(previous, output, status):
 
     replay = []
     for epoch in (6, 8):
-        state = torch.load(previous / f"original_epoch_{epoch}.pth",
-                           map_location="cpu", weights_only=True)
+        checkpoint = previous / f"{mode}_epoch_{epoch}.pth"
+        if mode == "fusion3" and not checkpoint.exists():
+            if epoch == 6:
+                checkpoint = previous / "fusion3_best.pth"
+            else:
+                # The original fusion3 run retained its final scores, but only saved its best weights.
+                recorded = previous / "fusion3_epoch_8_dev.csv"
+                with recorded.open(newline="") as stream:
+                    rows = list(csv.DictReader(stream))
+                assert [row["case"] for row in rows] == patients
+                result = dict(epoch=epoch, source=recorded.name,
+                              macro_dice=float(np.mean([float(r["macro_dice"]) for r in rows])))
+                s.log(f"historical {result}")
+                replay.append(result)
+                continue
+        state = torch.load(checkpoint, map_location="cpu", weights_only=True)
         assert state["epoch"] == epoch and state["seed"] == s.SEED
         model.load_state_dict(state["model"])
         del state
-        replay.append(evaluate("replay", epoch))
+        replay.append(dict(evaluate("replay", epoch), source=checkpoint.name))
     s.report("replay.json", replay)
     if replay[0]["macro_dice"] - replay[1]["macro_dice"] < 0.10:
         status.write_text("REPLAY_NEEDS_REVIEW\n")
@@ -87,13 +103,19 @@ def run(previous, output, status):
     digest = f.file_hash(weights)
     assert digest == json.loads((previous / "initialization.json").read_text())["checkpoint_sha256"]
     s.seed()
-    model = f.load_model("original")
+    model = f.load_model(mode)
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
-    pretrained = torch.load(weights, map_location="cpu", weights_only=True)
-    missing, unexpected = model.backbone.backbone.load_state_dict(pretrained, strict=False)
-    assert not missing and all(k.startswith("head.") for k in unexpected)
+    if mode == "fusion3":
+        shared_init = previous / "shared_init.pth"
+        pretrained = torch.load(shared_init, map_location="cpu", weights_only=True)
+        missing, unexpected = model.load_state_dict(pretrained, strict=False)
+        assert missing and all(k.startswith("cross_slice_fusion.") for k in missing) and not unexpected
+    else:
+        pretrained = torch.load(weights, map_location="cpu", weights_only=True)
+        missing, unexpected = model.backbone.backbone.load_state_dict(pretrained, strict=False)
+        assert not missing and all(k.startswith("head.") for k in unexpected)
     del pretrained
-    training = s.train_data("original", s.iaa.Affine(
+    training = s.train_data(mode, s.iaa.Affine(
         rotate=(-10, 10), translate_percent={"x": (-.04, .04), "y": (-.04, .04)}))
     shuffle = torch.Generator().manual_seed(s.SEED)
     loader = DataLoader(Subset(training, centers), batch_size=1,
@@ -116,7 +138,7 @@ def run(previous, output, status):
         return float(np.mean(losses))
 
     status.write_text("RUNNING shared epochs 1-6\n")
-    s.log(f"START seed={s.SEED}, GPU={torch.cuda.get_device_name()}, training centers={len(centers)}")
+    s.log(f"START mode={mode}, seed={s.SEED}, GPU={torch.cuda.get_device_name()}, training centers={len(centers)}")
     results = {}
     for epoch in range(1, 7):
         loss = train_epoch("shared", epoch)
