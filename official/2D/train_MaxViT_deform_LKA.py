@@ -47,6 +47,7 @@ parser.add_argument(
     choices=["original", "stack3", "fusion3"],
     help="original 2D, three-slice channel stack, or three-slice feature fusion",
 )
+parser.add_argument("--attention_gate", action="store_true", help="enable the 2D Attention U-Net gate in original mode")
 parser.add_argument("--n_gpu", type=int, default=1, help="total gpu")
 parser.add_argument("--deterministic", type=int, default=1, help="whether to use deterministic training")
 parser.add_argument("--base_lr", type=float, default=0.05, help="segmentation network base learning rate")
@@ -80,6 +81,8 @@ parser.add_argument("--eval", action="store_true", help="Perform evaluation only
 parser.add_argument("--throughput", action="store_true", help="Test throughput only")
 
 args = parser.parse_args()
+if args.attention_gate and args.input_mode != "original":
+    parser.error("--attention_gate requires --input_mode original")
 
 
 if __name__ == "__main__":
@@ -125,7 +128,7 @@ if __name__ == "__main__":
     if not os.path.exists(args.output_dir):
         os.makedirs(args.output_dir)
 
-    net = MaxViT_deformableLKAFormer(input_mode=args.input_mode).cuda(0)
+    net = MaxViT_deformableLKAFormer(input_mode=args.input_mode, attention_gate=args.attention_gate).cuda(0)
     input = torch.rand((1, 1 if args.input_mode == 'original' else 3, 224, 224)).cuda(0)
     n_parameters = sum(p.numel() for p in net.parameters() if p.requires_grad)
     net.eval()  # Profiling must not update BatchNorm statistics.

@@ -18,6 +18,7 @@ from utils import test_single_volume
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--input_mode', choices=['original', 'stack3', 'fusion3'], default='original')
+parser.add_argument("--attention_gate", action="store_true", help="enable the 2D Attention U-Net gate in original mode")
 parser.add_argument(
     "--volume_path",
     type=str,
@@ -71,6 +72,8 @@ parser.add_argument("--eval", action="store_true", help="Perform evaluation only
 parser.add_argument("--throughput", action="store_true", help="Test throughput only")
 
 args = parser.parse_args()
+if args.attention_gate and args.input_mode != "original":
+    parser.error("--attention_gate requires --input_mode original")
 if args.dataset == "Synapse":
     args.volume_path = os.path.join(args.volume_path, "test_vol_h5")
 # config = get_config(args)
@@ -134,14 +137,18 @@ if __name__ == "__main__":
     args.z_spacing = dataset_config[dataset_name]["z_spacing"]
     args.is_pretrain = True
 
-    net = MaxViT_deformableLKAFormer(num_classes=args.num_classes, input_mode=args.input_mode).cuda(0)
+    net = MaxViT_deformableLKAFormer(
+        num_classes=args.num_classes, input_mode=args.input_mode,
+        backbone_pretrain=False, attention_gate=args.attention_gate,
+    ).cuda(0)
 
-    snapshot = os.path.join(args.output_dir, "best_model.pth")
-    if not os.path.exists(snapshot):
+    snapshot = args.resume or os.path.join(args.output_dir, "best_model.pth")
+    if args.resume is None and not os.path.exists(snapshot):
         snapshot = snapshot.replace("best_model", "transfilm_epoch_" + str(args.max_epochs - 1))
-    msg = net.load_state_dict(torch.load(snapshot))
+    checkpoint = torch.load(snapshot, map_location="cpu")
+    msg = net.load_state_dict(checkpoint.get("model", checkpoint))
     print("self trained swin unet", msg)
-    snapshot_name = snapshot.split("/")[-1]
+    snapshot_name = os.path.basename(snapshot)
 
     log_folder = "./test_log/test_log_"
     os.makedirs(log_folder, exist_ok=True)

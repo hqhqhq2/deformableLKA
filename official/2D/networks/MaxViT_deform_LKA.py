@@ -658,14 +658,40 @@ class CrossSliceFeatureFusion(nn.Module):
         return center + self.proj(fused)
 
 
+class GridAttentionGate2D(nn.Module):
+    """Additive spatial gate from Attention U-Net (Oktay et al., Eq. 1)."""
+
+    def __init__(self, skip_channels, gating_channels):
+        super().__init__()
+        hidden_channels = skip_channels // 2
+        self.skip_projection = nn.Conv2d(skip_channels, hidden_channels, 2, stride=2, bias=False)
+        self.gating_projection = nn.Conv2d(gating_channels, hidden_channels, 1)
+        self.score = nn.Conv2d(hidden_channels, 1, 1)
+        # Start with uniform, near-pass-through coefficients in the sigmoid.
+        nn.init.zeros_(self.score.weight)
+        nn.init.constant_(self.score.bias, 3.0)
+
+    def forward(self, skip, gating_signal):
+        projected_skip = self.skip_projection(skip)
+        projected_signal = self.gating_projection(gating_signal)
+        if projected_signal.shape[-2:] != projected_skip.shape[-2:]:
+            projected_signal = F.interpolate(projected_signal, size=projected_skip.shape[-2:],
+                                             mode="bilinear", align_corners=False)
+        attention = self.score(F.relu(projected_skip + projected_signal)).sigmoid()
+        attention = F.interpolate(attention, size=skip.shape[-2:], mode="bilinear", align_corners=False)
+        return skip * attention
+
+
 class MaxViT_deformableLKAFormer(nn.Module):
     def __init__(
         self, num_classes=9, head_count=1, token_mlp_mode="mix_skip", input_mode="fusion3",
-        backbone_pretrain=True,
+        backbone_pretrain=True, attention_gate=False,
     ):
         super().__init__()
         if input_mode not in {"original", "stack3", "fusion3"}:
             raise ValueError(f"Unknown input mode: {input_mode}")
+        if attention_gate and input_mode != "original":
+            raise ValueError("attention_gate requires original input mode")
         self.input_mode = input_mode
 
         # Encoder
@@ -714,6 +740,10 @@ class MaxViT_deformableLKAFormer(nn.Module):
             n_class=num_classes,
             is_last=True,
         )
+        self.attention_gate = None
+        if attention_gate:
+            with torch.random.fork_rng(devices=[]):
+                self.attention_gate = GridAttentionGate2D(skip_channels=192, gating_channels=384)
 
     def forward(self, x):
         # Inputs: original [B,1,H,W]; stack3/fusion3 [B,3,H,W].
@@ -748,6 +778,9 @@ class MaxViT_deformableLKAFormer(nn.Module):
         # ---------------Decoder-------------------------
         tmp_3 = self.decoder_3(output_enc_3.permute(0, 2, 3, 1).view(b, -1, c))
         tmp_2 = self.decoder_2(tmp_3, output_enc_2.permute(0, 2, 3, 1))
+        if self.attention_gate is not None:
+            gating_signal = tmp_3.transpose(1, 2).reshape(b, -1, *output_enc_2.shape[-2:])
+            output_enc_1 = self.attention_gate(output_enc_1, gating_signal)
         tmp_1 = self.decoder_1(tmp_2, output_enc_1.permute(0, 2, 3, 1))
         tmp_0 = self.decoder_0(tmp_1, output_enc_0.permute(0, 2, 3, 1))
 
