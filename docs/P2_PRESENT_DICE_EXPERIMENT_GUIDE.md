@@ -57,7 +57,7 @@ LKA-Colab/
 
 3. 查看运行日志。笔记本检查 GPU 和空间，从 Drive 分块复制 ZIP，在本地解压，首次解压校验数据清单 SHA256。同一运行时会复用已有缓存。Git 单元把所选分支或完整 commit SHA 拉到 `/content/lka_repo`，输出精确 commit 和训练脚本 SHA256。**保存这两个值**，断连后或补折时可将 `GIT_REF` 填为该 commit。训练使用独立的 Python 3.10 环境、torch 2.4.1+cu121、torchvision 0.19.1+cu121 和 Agg 后端。
 4. 两个进程顺序执行。冒烟用所选折，`MODE="all"` 时用 fusion3，做 4 步训练、一例完整体验证、HD95、BN 冻结和 PNG 自检。通过后新进程从统一初始化开始正式训练两个模型。看到「已逐项核对三折协议」可确认新旧 `missing_organs`、各折训练/验证名单、中心切片顺序及洗牌种子均匹配。
-5. 两个单元均出现 `STATUS.txt = COMPLETE` 后，读底部诊断单元。先看两个模型的 Ep 16 与最佳差值、前景漏为背景和切片误报率，再看中途最大跌幅、最佳 HD95 和六例配对。四联图保存在新目录根的 `fold0_diagnostic_comparison.png`。只选一个模型也能查看已有结果，自动判读会等待另一单元完成。
+5. 两个单元均出现 `STATUS.txt = COMPLETE` 后，读底部诊断单元。先看两个模型的 Ep 16 与最佳差值、前景漏为背景和切片误报率，再看中途最大跌幅、最佳 HD95 和六例配对。诊断单元依次展示已有结果的 Fold 0、1、2，按各折协议列出六例病人，并将四联图分别保存为 `fold0_diagnostic_comparison.png`、`fold1_diagnostic_comparison.png`、`fold2_diagnostic_comparison.png`。A/B/C/D 判读使用 Fold 0 的两个完整单元。训练结束后，只运行最后两格即可重新展示。新运行时会挂载 Drive，使用自定义目录时先运行参数表单。
 
 表单中 `GRAD_CLIP=0.0` 会省略训练脚本的 `--grad-clip`。在已执行环境准备单元的 Colab 中，以下是首次实验等价的训练入口，通常直接使用笔记本即可。
 
