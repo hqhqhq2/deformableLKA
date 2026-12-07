@@ -1,4 +1,4 @@
-"""Fold 0 诊断。Notebook 在 Colab 主内核读取 Drive 结果，不加载模型权重。"""
+"""P2 三折结果展示与 Fold 0 场景判读。Notebook 在 Colab 主内核读取 Drive 结果，不加载模型权重。"""
 
 import csv
 import json
@@ -14,8 +14,11 @@ SHADOW_DROP = 0.05
 PP_TOL = 1e-9
 
 
-def read_unit(root, mode):
-    directory = root / 'fold_0' / mode
+def read_unit(root, mode, spec=None):
+    # 早期发布的 Fold 0 笔记本仍以两个参数调用。
+    if spec is None:
+        spec = {'fold': 0, 'val_cases': CASES}
+    directory = root / f"fold_{spec['fold']}" / mode
     path = directory / 'history.json'
     if not path.is_file():
         return None
@@ -24,13 +27,13 @@ def read_unit(root, mode):
     if not val:
         return None
     for record in val:
-        validate_cases(record['validation'], mode, record['epoch'], directory)
+        validate_cases(record['validation'], mode, record['epoch'], directory, spec)
     best = max(val, key=lambda r: r['val_dice'])
     path = directory / 'best_validation.csv'
     if path.is_file():
         with path.open(newline='', encoding='utf-8') as stream:
             cases = list(csv.DictReader(stream))
-        validate_cases(cases, mode, best['epoch'], path)
+        validate_cases(cases, mode, best['epoch'], path, spec)
     else:
         cases = best['validation']
     status = directory / 'STATUS.txt'
@@ -41,9 +44,9 @@ def read_unit(root, mode):
                 best_source=path.name if path.is_file() else 'history.json')
 
 
-def validate_cases(rows, mode, epoch, path):
-    if (sorted(r['case'] for r in rows) != list(CASES) or any(
-        (int(r['fold']), r['mode'], int(r['epoch'])) != (0, mode, epoch) for r in rows
+def validate_cases(rows, mode, epoch, path, spec):
+    if (sorted(r['case'] for r in rows) != sorted(spec['val_cases']) or any(
+        (int(r['fold']), r['mode'], int(r['epoch'])) != (spec['fold'], mode, epoch) for r in rows
     )):
         raise ValueError(f'{path} 的六例病人、折、模型或最佳轮次不匹配。')
 
@@ -84,12 +87,14 @@ def tables(units):
     return summary, pairs
 
 
-def draw_comparison(units, path):
+def draw_comparison(units, path, fold=0):
     fig, axes = plt.subplots(2, 2, figsize=(14, 10), layout='constrained')
     dice, bg, loss, singular = axes.flat
     spike = singular.twinx()
     colors = {'original': '#16628b', 'fusion3': '#a84513'}
-    bg.axhspan(15, 20, alpha=.12, color='gray')
+    fig.suptitle(f'Fold {fold} | Original and fusion3')
+    if fold == 0:
+        bg.axhspan(15, 20, alpha=.12, color='gray')
     for (run, mode), unit in units.items():
         if unit is None:
             continue
@@ -135,7 +140,7 @@ def drawdown(values):
     return float((np.maximum.accumulate(values) - values).max())
 
 
-def classify(new, config):
+def classify(new, config, *, all_complete=False):
     """返回场景及判据，边界/不充分证据留待复核。"""
     if any(not new[m] or not new[m]['complete'] for m in MODES):
         return '待完成', ['需要新 Fold 0 两个 COMPLETE 单元、16 轮历史和最佳病例 CSV。']
@@ -183,13 +188,54 @@ def classify(new, config):
     if original['best']['val_dice'] < .70 or not 10 <= fusion['best']['epoch'] <= 16 or not hd < 25:
         return '待复核', evidence + ['稳定性过关；需复核 original 峰值、fusion3 最佳轮次和 HD95 的收敛目标。']
     by_case = [{r['case']: float(r['macro_dice']) for r in unit['cases']} for unit in (original, fusion)]
-    delta = [100 * (by_case[1][c] - by_case[0][c]) for c in CASES]
+    delta = [100 * (by_case[1][c] - by_case[0][c]) for c in by_case[0]]
     deficit = np.mean(delta) <= -1.5 + PP_TOL
     behind = sum(d < 0 for d in delta)
     evidence.append(f'六例最佳权重配对，fusion3 − original 平均 {np.mean(delta):+.2f} pp，{behind}/6 例落后。')
     extend = '保持参数和 OUT_SUBDIR，FOLD 依次选 1、2 或直接选 all，复用已完成单元。'
+    if all_complete:
+        extend = '三折均已完成，可在最后一个单元查看 18 例的总体配对结果。'
     if deficit and behind >= 4:
         return 'C', evidence + [extend, '结合 case0021、case0006 的器官 Dice、HD95 和漏分率复核结构差异。']
     if deficit:
         return '待复核', evidence + ['均值差达到 1.5 pp，但落后病例少于四例。']
     return 'A', evidence + [extend]
+
+
+def show_folds(out, baseline, folds=(0, 1, 2)):
+    """展示指定折的已有输出，病例和顺序来自本次训练协议。"""
+    import pandas as pd
+    from IPython.display import Image, Markdown, display
+
+    protocol = json.loads((out / 'cv_folds_protocol.json').read_text(encoding='utf-8'))
+    specs = {spec['fold']: spec for spec in protocol['folds']}
+    columns = pd.MultiIndex.from_product([['Dice_pct', 'HD95_vox', 'organ_as_background_pct'],
+                                          ['old', 'new'], MODES])
+    for fold in folds:
+        spec = specs[fold]
+        if len(spec['val_cases']) != 6 or len(set(spec['val_cases'])) != 6:
+            raise ValueError(f'Fold {fold} 协议中应有六个不同的验证病例。')
+        new = {mode: read_unit(out, mode, spec) for mode in MODES}
+        if not any(new.values()):
+            print(f'Fold {fold} 暂无新实验验证记录。')
+            continue
+        units = {('old', mode): read_unit(baseline, mode, spec) for mode in MODES}
+        units.update({('new', mode): unit for mode, unit in new.items()})
+        summary, pairs = tables(units)
+        display(Markdown(f'### Fold {fold} · 新旧实验对比'))
+        print('Dice、漏为背景与切片缺席误报率以 % 表示，差值为百分点，HD95 为体素。')
+        display(pd.DataFrame(summary).round(3).fillna('—'))
+        print('六例配对 · 各模型取各自最佳轮次。')
+        paired = pd.DataFrame(pairs).pivot(index='case', columns=['run', 'model'])
+        display(paired.reindex(index=spec['val_cases'], columns=columns).round(3).fillna('—'))
+
+        figure = out / f'fold{fold}_diagnostic_comparison.png'
+        draw_comparison(units, figure, fold)
+        display(Image(filename=str(figure)))
+        print('诊断图', figure)
+        if fold == 0:
+            config = json.loads((out / 'run_config.json').read_text(encoding='utf-8'))
+            scenario, reasons = classify(new, config, all_complete=(out / 'cv_statistical_tests.json').is_file())
+            print('Fold 0 判读', scenario)
+            for reason in reasons:
+                print('·', reason)

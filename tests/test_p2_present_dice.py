@@ -303,21 +303,49 @@ class NotebookTests(unittest.TestCase):
                 actual = subprocess.check_output(['git', '-C', str(root / 'lka_repo'), 'rev-parse', 'HEAD'], text=True)
                 self.assertEqual(actual.strip(), sha)
 
-    def write_units(self, root):
+    def write_units(self, root, fold=0, cases=diag.CASES):
         for mode in diag.MODES:
-            directory = root / 'fold_0' / mode
+            directory = root / f'fold_{fold}' / mode
             directory.mkdir(parents=True)
             history = []
             for e in range(1, 17):
                 dice = .69 + min(12, e) * .002
-                rows = [dict(case=c, fold=0, epoch=e, mode=mode, macro_dice=dice, macro_hd95_vox=20,
-                             organ_as_background=.18, slice_absent_fp_rate=.04) for c in diag.CASES]
+                rows = [dict(case=c, fold=fold, epoch=e, mode=mode, macro_dice=dice, macro_hd95_vox=20,
+                             organ_as_background=.18, slice_absent_fp_rate=.04) for c in cases]
                 history.append(dict(epoch=e, train_legacy_loss=.33, train_ce_loss=.25, train_dice_loss=.15,
                                     train_loss=.19, absent_singularity_frac=.01, grad_spike_ratio=3, grad_norm_p99=1.5,
                                     val_dice=dice if e % 2 == 0 else None, validation=rows if e % 2 == 0 else []))
             cv.write_json(directory / 'history.json', history)
             cv.write_csv(directory / 'best_validation.csv', history[11]['validation'])
             (directory / 'STATUS.txt').write_text('COMPLETE')
+
+    def test_all_fold_displays_follow_protocol(self):
+        from IPython.display import Image, Markdown
+        import pandas as pd
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cases = [list(diag.CASES), [f'case{i:04}' for i in range(101, 107)],
+                     [f'case{i:04}' for i in range(201, 207)]]
+            specs = [dict(fold=i, val_cases=patients) for i, patients in enumerate(cases)]
+            for spec in specs:
+                self.write_units(root, spec['fold'], spec['val_cases'])
+            cv.write_json(root / 'cv_folds_protocol.json', {'folds': specs})
+            cv.write_json(root / 'run_config.json', CONFIG)
+            cv.write_json(root / 'cv_statistical_tests.json', {})
+            with patch('IPython.display.display') as display, patch('builtins.print') as output:
+                diag.show_folds(root, root / 'missing-baseline')
+            shown = [call.args[0] for call in display.call_args_list]
+            self.assertEqual([list(obj.index) for obj in shown if isinstance(obj, pd.DataFrame)
+                              and obj.index.name == 'case'], cases)
+            self.assertEqual(len([obj for obj in shown if isinstance(obj, Markdown)]), 3)
+            self.assertEqual([Path(obj.filename).name for obj in shown if isinstance(obj, Image)],
+                             [f'fold{i}_diagnostic_comparison.png' for i in range(3)])
+            self.assertEqual([call.args for call in output.call_args_list if call.args[0] == 'Fold 0 判读'],
+                             [('Fold 0 判读', 'A')])
+            bad_spec = dict(fold=2, val_cases=cases[1])
+            with self.assertRaisesRegex(ValueError, '六例病人'):
+                diag.read_unit(root, 'original', bad_spec)
 
     def test_tables_plot_and_decisions(self):
         with tempfile.TemporaryDirectory() as tmp:
