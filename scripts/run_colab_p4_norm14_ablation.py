@@ -41,6 +41,10 @@ OLD_F0 = dict(dice=0.68771, hd95=23.91, distant=0.01144, grid14_skip_shift_pp=0.
               res_center=1.23e-5, pre_ln_rms=42857.0)
 P2_F0 = dict(fusion3_dice=0.70365, fusion3_hd95=14.88,
              original_dice=0.69651, original_hd95=14.94)
+# Verified v1 script SHA-256: training & epoch-16 validation for fusion3_stable_drop_norm14
+# were bit-for-bit identical; only post-training mechanism_unit failed on skip_capture arity.
+LEGACY_V1_SCRIPT_SHA256 = '66f1f79e2d76dcec16efc887276fb6e1a7dbed47b048d396d1585dea3f14a65b'
+LEGACY_V1_COMPAT_MODES = ('fusion3_stable_drop_norm14',)
 
 
 def check(condition, message):
@@ -57,9 +61,10 @@ def normalize_grid14(x):
 
 
 class Norm14Hook:
-    """Replace only the second feature returned by model.backbone."""
+    """Replace only the second feature returned by model.backbone (or passively capture when disabled)."""
 
-    def __init__(self):
+    def __init__(self, apply_norm=True):
+        self.apply_norm = apply_norm
         self.pre = None
         self.post = None
         self.capture = False
@@ -68,10 +73,12 @@ class Norm14Hook:
         check(isinstance(output, (tuple, list)) and len(output) == 4,
               'model.backbone must return Grid 7/14/28/56 features')
         x2 = output[1]
-        y2 = normalize_grid14(x2)
+        y2 = normalize_grid14(x2) if self.apply_norm else x2
         if self.capture:
             self.pre = x2.detach()
             self.post = y2.detach()
+        if not self.apply_norm:
+            return None
         values = list(output)
         values[1] = y2
         return tuple(values) if isinstance(output, tuple) else values
@@ -118,12 +125,12 @@ def adapt_model(model, mode, fold):
         model.cross_slice_fusion = nn.ModuleList(
             p4.Fusion(layer, stable=True) for layer in model.cross_slice_fusion)
     freeze_dead_branches(model)
-    policy = None
+    model.slice_policy = None
     if input_mode == 'fusion3':
         policy = NeighborPolicy(mode, fold)
         model.slice_policy = policy
         model.register_forward_pre_hook(policy)
-    hook = Norm14Hook()
+    hook = Norm14Hook(apply_norm=(mode != 'fusion3_drop'))
     model.norm14_hook = hook
     model.norm14_handle = model.backbone.register_forward_hook(hook)
     return model
@@ -277,7 +284,7 @@ def mechanism_case(model, mode, case, fold, volume, baseline_row, s, f, smoke=Fa
     def up_capture(_, __, output):
         up_ratios.append(_as_nchw(output, 14).detach().cpu())
 
-    def skip_capture(_, args, __):
+    def skip_capture(_, args):
         traces.setdefault('skip14', []).append(args[1].detach().permute(0, 3, 1, 2).cpu())
 
     handles.append(model.decoder_2.x1_linear.register_forward_hook(up_capture))
@@ -288,6 +295,7 @@ def mechanism_case(model, mode, case, fold, volume, baseline_row, s, f, smoke=Fa
             lka_ratios[index].append((_rms(output - args[0]), _rms(args[0])))
         handles.append(layer.register_forward_hook(lka_capture))
 
+    center_slice = (lambda t: t[1:2]) if model.input_mode == 'fusion3' else (lambda t: t)
     model.eval()
     try:
         with torch.inference_mode(), mech.observe(model, detailed=False) as trace:
@@ -297,14 +305,14 @@ def mechanism_case(model, mode, case, fold, volume, baseline_row, s, f, smoke=Fa
                 check(hook.pre is not None and hook.post is not None, 'norm14 capture missing')
                 check(4 in block_values and torch.equal(hook.pre.cpu(), block_values[4][-1]),
                       'Grid14 export is not the untouched stages[2].blocks[4] output')
-                traces.setdefault('pre14', []).append(hook.pre.cpu())
-                traces.setdefault('post14', []).append(hook.post.cpu())
+                traces.setdefault('pre14', []).append(center_slice(hook.pre.cpu()))
+                traces.setdefault('post14', []).append(center_slice(hook.post.cpu()))
                 maps = mech.features(trace)
                 traces.setdefault('decoder_features', []).append(maps[1].detach().cpu())
-        pre_stats = _mean_stats([activation_summary(x) for x in traces['pre14']])
+        pre_stats = activation_summary(torch.cat(traces['pre14']))
         post = torch.cat(traces['post14'])
-        block_stats = {f'stages2_block_{i}': _mean_stats(
-            [activation_summary(x) for x in vals]) for i, vals in block_values.items()}
+        block_stats = {f'stages2_block_{i}': activation_summary(
+            torch.cat([center_slice(x) for x in vals])) for i, vals in block_values.items()}
         post_stats = activation_summary(post)
         balance = torch.cat(up_ratios)
         skip = torch.cat(traces['skip14'])
@@ -341,7 +349,8 @@ def mechanism_case(model, mode, case, fold, volume, baseline_row, s, f, smoke=Fa
     normal = torch.cat(normal_masks).cpu().numpy()[:, index[:, None], index[None, :]]
     logits = dict(logits_l1_diff=float(normal_diffs[:, 0].mean().cpu()),
                   logits_l2_diff=float(torch.sqrt(normal_diffs[:, 1].mean()).cpu()),
-                  logits_max_abs_diff=normal_max_error)
+                  logits_max_abs_diff=normal_max_error,
+                  pred_change_rate_gt_fg=0.0, pred_change_rate_all=0.0)
     base = mech.Strict(truth).score(normal)
     _match_epoch16(base, baseline_row, case)
     means = {g: mech.channel_mean(bank, g) for g in (7, 14)}
@@ -362,6 +371,8 @@ def mechanism_case(model, mode, case, fold, volume, baseline_row, s, f, smoke=Fa
                    delta_dice_pp=(base['macro_dice'] - metric['macro_dice']) * 100,
                    delta_hd95_vox=metric['macro_hd95_vox'] - base['macro_hd95_vox'], **diff)
         rows.append(row)
+    del bank, full
+    torch.cuda.empty_cache()
     pre_tail = block_stats.get('stages2_block_4', pre_stats)
     return dict(case=case, sampled_slices=chosen, pre_ln_grid14=pre_stats,
                 pre_ln_after_stage2=pre_tail, stages2_blocks=block_stats, post_ln_grid14=post_stats,
@@ -402,15 +413,23 @@ def mechanism_unit(directory, model, mode, spec, volumes, s, f, smoke=False):
 def training_stability(history):
     result = {}
     records = {row['epoch']: row for row in history}
+    late_means = []
     for epoch in (12, 14, 16):
         record = records.get(epoch)
         values = [row['macro_dice'] for row in record['validation']
                   if row.get('macro_dice') is not None] if record else []
-        result[f'val_dice_epoch_{epoch}_mean'] = float(np.mean(values)) if values else None
+        ep_mean = float(np.mean(values)) if values else None
+        if ep_mean is not None:
+            late_means.append(ep_mean)
+        result[f'val_dice_epoch_{epoch}_mean'] = ep_mean
         result[f'val_dice_epoch_{epoch}_sd'] = (float(np.std(values, ddof=1))
                                                 if len(values) > 1 else None)
         result[f'val_dice_epoch_{epoch}_range'] = (float(max(values) - min(values))
                                                    if values else None)
+    result['val_dice_ep12_14_16_mean'] = float(np.mean(late_means)) if late_means else None
+    result['val_dice_ep12_14_16_sd'] = float(np.std(late_means, ddof=1)) if len(late_means) > 1 else None
+    result['val_dice_ep12_14_16_range'] = (float(max(late_means) - min(late_means))
+                                           if late_means else None)
     norms = [value for record in history for value in record.get('grad_norm_values', [])]
     result.update(grad_norm_samples=len(norms),
                   grad_norm_median=float(np.percentile(norms, 50)) if norms else None,
@@ -419,11 +438,29 @@ def training_stability(history):
     return result
 
 
+def _is_legacy_v1_config(saved, expected):
+    if saved.get('norm14_script_sha256') != LEGACY_V1_SCRIPT_SHA256:
+        return False
+    return {k: v for k, v in saved.items() if k != 'norm14_script_sha256'} == {
+        k: v for k, v in expected.items() if k != 'norm14_script_sha256'}
+
+
+def _bind_or_accept_unit(directory, expected, mode):
+    path = directory / 'UNIT_CONFIG.json'
+    if mode in LEGACY_V1_COMPAT_MODES and path.is_file():
+        saved = cv.read_json(path)
+        if _is_legacy_v1_config(saved, expected):
+            cv.log(f'{directory} 命中已核验 v1 配置 ({LEGACY_V1_SCRIPT_SHA256[:12]})，保留原训练指纹免重训')
+            return saved
+    cv.bind_config(directory, 'UNIT_CONFIG.json', expected)
+    return expected
+
+
 def train_unit(directory, config, spec, mode, data, groups, index, s, f, smoke=False):
     expected = cv.unit_config(spec, mode, PROTOCOL, config)
     with cv.runtime_lock(directory):
         if not smoke:
-            cv.bind_config(directory, 'UNIT_CONFIG.json', expected)
+            expected = _bind_or_accept_unit(directory, expected, mode)
             if cv.is_complete(directory):
                 completed(directory, expected, spec, mode)
                 (directory / 'resume.pth').unlink(missing_ok=True)
@@ -467,6 +504,8 @@ def train_unit(directory, config, spec, mode, data, groups, index, s, f, smoke=F
             cv.restore_rng(state['rng'], s, shuffle, augmentation)
             if model.slice_policy is not None:
                 model.slice_policy.rng.setstate(state['neighbor_rng'])
+            cv.log(f'Fold {spec["fold"]} {mode} 从 epoch {len(history)} 断点恢复'
+                   + ('（训练已满 16 轮，直接补跑终轮机制复查）' if len(history) == cv.EPOCHS else ''))
             del state
         input_mode = 'original' if mode == 'original_norm14' else 'fusion3'
         predictor = SimpleNamespace(predict=lambda net, x, shape, _: f.predict(net, x, shape, input_mode),
@@ -511,7 +550,10 @@ def train_unit(directory, config, spec, mode, data, groups, index, s, f, smoke=F
 
 
 def completed(directory, expected, spec, mode):
-    check(cv.read_json(directory / 'UNIT_CONFIG.json') == expected, f'Unit mismatch: {directory}')
+    saved_unit = cv.read_json(directory / 'UNIT_CONFIG.json')
+    matches = saved_unit == expected or (
+        mode in LEGACY_V1_COMPAT_MODES and _is_legacy_v1_config(saved_unit, expected))
+    check(matches, f'Unit mismatch: {directory}')
     history = cv.read_json(directory / 'history.json')
     cv.check_history(history, 16, spec, mode)
     rows = history[-1]['validation']
@@ -681,7 +723,10 @@ def summarize(out, runs, protocol, config, baseline, p4_history):
                                    delta_hd95_vox=a['macro_hd95_vox'] - b['macro_hd95_vox'],
                                    candidate_distant_rate=a.get('distant_rate'),
                                    reference_distant_rate=b.get('distant_rate'),
-                                   delta_distant_pp=(a.get('distant_rate', 0) - b.get('distant_rate', 0)) * 100,
+                                   delta_distant_pp=(
+                                       (a['distant_rate'] - b['distant_rate']) * 100
+                                       if a.get('distant_rate') is not None and b.get('distant_rate') is not None
+                                       else None),
                                    winner=('candidate' if a['macro_dice'] > b['macro_dice'] else
                                            'reference' if a['macro_dice'] < b['macro_dice'] else 'tie')))
     _write_csv(out / 'paired_cases.csv', paired)
@@ -869,6 +914,18 @@ def smoke_test(data, groups, protocol, index, identity, config, s, f):
         model.backbone(changed)
         second = hook.post.clone()
     check(torch.equal(first[:2], second[:2]), 'Grid14 normalization mixed slice samples')
+    hook.capture = False
+    # Verify fusion3_drop does NOT normalize Grid 14 and original_norm14 has no slice_policy.
+    check(models['original_norm14'][0].slice_policy is None, 'original_norm14 must not attach slice_policy')
+    drop_model = models['fusion3_drop'][0]
+    drop_model.eval()
+    check(not drop_model.norm14_hook.apply_norm, 'fusion3_drop must not apply norm14')
+    drop_model.norm14_hook.capture = True
+    with torch.inference_mode():
+        drop_out = drop_model.backbone(x)
+    drop_model.norm14_hook.capture = False
+    check(torch.equal(drop_out[1], drop_model.norm14_hook.pre),
+          'fusion3_drop unexpectedly modified Grid 14 features')
 
     # One optimizer step per mode is four total GPU steps. Force the two drop policies to fire.
     for mode in MODES:
@@ -966,6 +1023,19 @@ def main():
                   neighbor_drop=P_DROP, modes=list(MODES), eval_epochs=list(cv.EVAL_EPOCHS),
                   hd_epochs=list(cv.HD_EPOCHS), primary_epoch=16, output_dir=OUTPUT,
                   distant_source=distant_source)
+    out.mkdir(parents=True, exist_ok=True)
+    with cv.runtime_lock(out):
+        existing_cfg = out / 'run_config.json'
+        if existing_cfg.is_file():
+            saved_cfg = cv.read_json(existing_cfg)
+            if _is_legacy_v1_config(saved_cfg, config):
+                cv.log(f'Upgrading {existing_cfg} from verified v1 ({LEGACY_V1_SCRIPT_SHA256[:12]}) '
+                       f'to fixed script ({config["norm14_script_sha256"][:12]})')
+                cv.write_json(out / 'v1_upgrade_audit.json',
+                              dict(previous_script_sha256=LEGACY_V1_SCRIPT_SHA256,
+                                   upgraded_script_sha256=config['norm14_script_sha256'],
+                                   compat_modes=list(LEGACY_V1_COMPAT_MODES)))
+                cv.write_json(existing_cfg, config)
     cv.configure_output(out, config, ref)
     with cv.runtime_lock(out):
         actual_distant_source = p4.supplement(source, out, p2_baseline, (data, groups, s, f))
